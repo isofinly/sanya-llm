@@ -1,0 +1,35 @@
+# Secrets and local configuration
+.env
+.envrc
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# uv
+.uv/
+
+# Nix
+result
+result-*
+.direnv/
+
+# Local runtime data
+prompts/
+stickers.json
+*.csv
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
