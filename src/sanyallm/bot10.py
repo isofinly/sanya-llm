@@ -105,7 +105,11 @@ STICKER_CHANCE = 0.35  # fraction of replies that get a sticker follow-up
 # torch, so it is deliberately not a Python dependency of this bot):
 # https://github.com/k2-fsa/OmniVoice
 #
-# Two OmniVoice capabilities drive the integration:
+# Three OmniVoice capabilities drive the integration:
+# - Voice Cloning: `--ref_audio` + `--ref_text` reproduce a reference voice.
+#   Set OMNIVOICE_REF_AUDIO to a 3-10s clip (24 kHz mono WAV works best) and
+#   OMNIVOICE_REF_TEXT to its exact transcript. When a reference is configured,
+#   the voice-design default is dropped so the clone is not overridden.
 # - Voice Design: Control voices via assigned speaker attributes (gender, age,
 #   pitch, dialect/accent, whisper, etc.). They are passed via --instruct;
 #   `/voice <instruct>` stores them per chat, OMNIVOICE_INSTRUCT sets the
@@ -115,9 +119,14 @@ STICKER_CHANCE = 0.35  # fraction of replies that get a sticker follow-up
 #   forwarded to OmniVoice verbatim, so these inline controls survive.
 OMNIVOICE_CMD = os.environ.get("OMNIVOICE_CMD", "omnivoice-infer")
 OMNIVOICE_MODEL = os.environ.get("OMNIVOICE_MODEL", "k2-fsa/OmniVoice")
-OMNIVOICE_INSTRUCT = os.environ.get(
-    "OMNIVOICE_INSTRUCT", "male, very low pitch, russian accent"
-).strip()
+OMNIVOICE_INSTRUCT_DEFAULT = "male, very low pitch, russian accent"
+OMNIVOICE_REF_AUDIO = os.environ.get("OMNIVOICE_REF_AUDIO", "").strip()
+OMNIVOICE_REF_TEXT = os.environ.get("OMNIVOICE_REF_TEXT", "").strip()
+_configured_instruct = os.environ.get("OMNIVOICE_INSTRUCT")
+if _configured_instruct is None:
+    OMNIVOICE_INSTRUCT = "" if OMNIVOICE_REF_AUDIO else OMNIVOICE_INSTRUCT_DEFAULT
+else:
+    OMNIVOICE_INSTRUCT = _configured_instruct.strip()
 OMNIVOICE_DEVICE = os.environ.get("OMNIVOICE_DEVICE", "").strip()
 OMNIVOICE_ARGS = os.environ.get("OMNIVOICE_ARGS", "").strip()
 OMNIVOICE_TIMEOUT = float(os.environ.get("OMNIVOICE_TIMEOUT", "300"))
@@ -155,6 +164,7 @@ VOICE_SYSTEM_HINT_RU = (
     "пиньинь, фонемы и любую другую транскрипцию."
 )
 
+
 def sanitize(text: str) -> str:
     """Remove bracketed labels from a chat message, leaving plain text only.
 
@@ -180,6 +190,21 @@ def _omnivoice_argv() -> list[str] | None:
 
 def omnivoice_available() -> bool:
     return _omnivoice_argv() is not None
+
+
+def _omnivoice_reference_args() -> list[str]:
+    """Return voice-cloning flags for the configured reference, if any.
+
+    Omitting --ref_text makes OmniVoice auto-transcribe with Whisper, which
+    downloads and loads a separate ASR model; pass OMNIVOICE_REF_TEXT to keep
+    cloning local and fast.
+    """
+    if not OMNIVOICE_REF_AUDIO:
+        return []
+    args = [f"--ref_audio={OMNIVOICE_REF_AUDIO}"]
+    if OMNIVOICE_REF_TEXT:
+        args.append(f"--ref_text={OMNIVOICE_REF_TEXT}")
+    return args
 
 
 # Emoji reactions the bot may randomly slap on *any* message in a chat it's
@@ -892,6 +917,29 @@ async def build_message_media(update: Update) -> tuple[list[dict], list[str]]:
 # ---------------------------------------------------------------------------
 
 
+def _omnivoice_cmd(
+    argv: list[str], text: str, output: Path, instruct: str | None
+) -> list[str]:
+    """Build the omnivoice-infer command line for one render."""
+    cmd = [
+        *argv,
+        f"--model={OMNIVOICE_MODEL}",
+        f"--text={text}",
+        f"--output={output}",
+        *_omnivoice_reference_args(),
+    ]
+    if instruct:
+        cmd.append(f"--instruct={instruct}")
+    if OMNIVOICE_DEVICE:
+        cmd.append(f"--device={OMNIVOICE_DEVICE}")
+    if OMNIVOICE_ARGS:
+        try:
+            cmd.extend(shlex.split(OMNIVOICE_ARGS))
+        except ValueError:
+            logger.warning("Ignoring malformed OMNIVOICE_ARGS")
+    return cmd
+
+
 async def synthesize_voice(text: str, instruct: str | None) -> bytes | None:
     """Render text with OmniVoice and return OGG/Opus bytes, or None.
 
@@ -912,21 +960,7 @@ async def synthesize_voice(text: str, instruct: str | None) -> bytes | None:
     with tempfile.TemporaryDirectory(prefix="sanyallm-tts-") as tmp:
         wav_path = Path(tmp) / "reply.wav"
         ogg_path = Path(tmp) / "reply.ogg"
-        cmd = [
-            *argv,
-            f"--model={OMNIVOICE_MODEL}",
-            f"--text={text}",
-            f"--output={wav_path}",
-        ]
-        if instruct:
-            cmd.append(f"--instruct={instruct}")
-        if OMNIVOICE_DEVICE:
-            cmd.append(f"--device={OMNIVOICE_DEVICE}")
-        if OMNIVOICE_ARGS:
-            try:
-                cmd.extend(shlex.split(OMNIVOICE_ARGS))
-            except ValueError:
-                logger.warning("Ignoring malformed OMNIVOICE_ARGS")
+        cmd = _omnivoice_cmd(argv, text, wav_path, instruct)
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -1810,6 +1844,10 @@ async def voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     /voice reset           drop the chat's instruct, back to OMNIVOICE_INSTRUCT
     /voice <instruct>      voice design, e.g. "female, low pitch, british accent"
                            (also enables voice replies)
+
+    Voice cloning is configured globally: OMNIVOICE_REF_AUDIO selects the
+    reference clip and OMNIVOICE_REF_TEXT its transcript. A per-chat instruct
+    is still passed alongside the reference, as OmniVoice combines both.
     """
     chat_id = update.effective_chat.id
     state = chat_state[chat_id]["voice"]
@@ -1818,15 +1856,18 @@ async def voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if not args:
         instruct = state["instruct"] or "авто"
+        clone = OMNIVOICE_REF_AUDIO or "выкл"
         await update.message.reply_text(
             f"Голосовые ответы: {'вкл' if state['enabled'] else 'выкл'}\n"
             f"Голос: {instruct}\n"
+            f"Клонирование: {clone}\n"
             f"OmniVoice: {'найден' if available else 'не найден'}\n\n"
             "/voice on — включить\n"
             "/voice off — выключить\n"
             "/voice reset — сбросить instruct\n"
             "/voice <instruct> — голосовой дизайн, например: "
-            "female, low pitch, british accent"
+            "female, low pitch, british accent\n"
+            "Клонирование задаётся OMNIVOICE_REF_AUDIO и OMNIVOICE_REF_TEXT."
         )
         return
 
@@ -2293,6 +2334,18 @@ def main() -> None:
             resolved,
             OMNIVOICE_DEVICE or "auto",
         )
+        if OMNIVOICE_REF_AUDIO:
+            ref_path = Path(OMNIVOICE_REF_AUDIO)
+            if ref_path.is_file():
+                logger.info(
+                    "OmniVoice voice cloning reference: %s%s",
+                    ref_path,
+                    ""
+                    if OMNIVOICE_REF_TEXT
+                    else " (no ref_text: Whisper ASR will download and run)",
+                )
+            else:
+                logger.warning("OMNIVOICE_REF_AUDIO not found: %s", ref_path)
     else:
         logger.info(
             "OmniVoice not found (%s); install with `uv tool install omnivoice` "

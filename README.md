@@ -61,7 +61,9 @@ stored in the repository.
 | `VOICE_REPLIES` | no | Set to `1`/`true`/`on` to enable voice replies by default in every chat. Default: off; `/voice on` enables per chat. |
 | `OMNIVOICE_CMD` | no | OmniVoice inference command. Default: `omnivoice-infer`. Point it at a wrapper or absolute path if OmniVoice lives in another environment. |
 | `OMNIVOICE_MODEL` | no | OmniVoice model ID or local path. Default: `k2-fsa/OmniVoice`. |
-| `OMNIVOICE_INSTRUCT` | no | Default voice-design attributes. Default: `male, very low pitch, russian accent` (`russian accent` only affects English speech; Russian text is already synthesized in Russian). Set it empty for auto voice. |
+| `OMNIVOICE_REF_AUDIO` | no | Reference clip for voice cloning, ideally 3-10s of clean speech as 24 kHz mono WAV. Empty disables cloning. |
+| `OMNIVOICE_REF_TEXT` | no | Exact transcript of `OMNIVOICE_REF_AUDIO`. If empty, OmniVoice auto-transcribes with Whisper, which downloads and loads a separate ASR model. |
+| `OMNIVOICE_INSTRUCT` | no | Default voice-design attributes. Default: `male, very low pitch, russian accent` (`russian accent` only affects English speech; Russian text is already synthesized in Russian). Set it empty for auto voice. When `OMNIVOICE_REF_AUDIO` is set, this default is dropped so the clone is not overridden; an explicit value is still passed alongside the reference. |
 | `OMNIVOICE_DEVICE` | no | Device passed to OmniVoice (`mps`, `cuda:0`, `cpu`, ...). Empty means auto-detect. |
 | `OMNIVOICE_ARGS` | no | Extra `omnivoice-infer` flags as one string, e.g. `--num_step=16 --speed=1.1`. |
 | `OMNIVOICE_TIMEOUT` | no | Seconds to wait for one OmniVoice render. Default: `300`. |
@@ -143,6 +145,31 @@ pinyin tone corrections such as `ZHE2`, and CMU phonemes in brackets such as
 `[B EY1 S]`. The bot sends the result with Telegram's `sendVoice` method
 (OGG/Opus voice bubble), and the normal text answer is still sent. Voice
 replies are enabled only when `omnivoice-infer` (or `OMNIVOICE_CMD`) resolves.
+
+#### Voice cloning
+
+Voice cloning needs a short reference clip and its exact transcript. Longer
+references slow inference and can hurt similarity, so cut 3-10 seconds. The
+working tree has `sample_ref.wav`, a normalized 10-second 24 kHz mono clip made
+from `sample.ogg`; transcribe that clip and set both variables:
+
+```sh
+# Recreate the clip from any source (Telegram OGG/Opus works):
+ffmpeg -ss 0 -t 10 -i sample.ogg \
+  -af loudnorm=I=-16:TP=-1.5:LRA=11 \
+  -ar 24000 -ac 1 -c:a pcm_s16le sample_ref.wav
+
+export OMNIVOICE_REF_AUDIO=sample_ref.wav
+export OMNIVOICE_REF_TEXT='Exact transcript of those 10 seconds.'
+```
+
+`OMNIVOICE_REF_TEXT` must describe the trimmed clip, not the full original.
+Omitting it makes OmniVoice load Whisper to auto-transcribe the reference,
+which adds a model download and latency. When cloning is configured, `/voice`
+reports the reference and the default voice-design instruct is not passed;
+`/voice <instruct>` still adds attributes, and OmniVoice lets the reference
+win where the two conflict. `/voice off` disables voice replies but keeps the
+reference configured.
 
 Set `VOICE_REPLIES=on` to default new chats to voice, and `OMNIVOICE_INSTRUCT`
 for the default voice design. `OMNIVOICE_DEVICE=mps` is typical on Apple

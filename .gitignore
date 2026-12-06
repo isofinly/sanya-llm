@@ -33,3 +33,6 @@ stickers.json
 .DS_Store
 .idea/
 .vscode/
+
+*.wav
+*.ogg
