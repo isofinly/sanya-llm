@@ -29,6 +29,11 @@
               httpx
               python-telegram-bot
             ];
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postFixup = ''
+              wrapProgram $out/bin/sanyallm \
+                --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg ]}
+            '';
             doCheck = false;
             meta = {
               description = "Telegram bot backed by a local llama-server";
@@ -49,6 +54,7 @@
             ps: with ps; [
               httpx
               python-telegram-bot
+              huggingface-hub
             ]
           );
         in
@@ -58,6 +64,7 @@
               python
               pkgs.uv
               pkgs.ruff
+              pkgs.ffmpeg
             ];
             shellHook = ''
               export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"

@@ -2,9 +2,10 @@
 """Telegram bot backed by a local llama-server (OpenAI-compatible API).
 
 The bot keeps short per-chat/per-persona histories, enriches prompts with
-Telegram context (author, reply chain, recent messages), optionally adds
-stickers and emoji reactions, and can query the unofficial my.itmo.ru
-schedule API when ITMO credentials are configured.
+Telegram context (author, reply chain, recent messages), passes photos and
+audio to a multimodal llama-server, optionally synthesizes voice replies with
+OmniVoice, optionally adds stickers and emoji reactions, and can query the
+unofficial my.itmo.ru schedule API when ITMO credentials are configured.
 
 Run `uv run sanyallm` (see README.md for configuration and llama-server
 setup). No credentials are stored in this file; everything sensitive comes
@@ -19,10 +20,13 @@ import json
 import logging
 import os
 import re
+import shlex
+import shutil
+import tempfile
 import time
 import urllib.parse
 import uuid
-from base64 import urlsafe_b64encode
+from base64 import b64encode, urlsafe_b64encode
 from collections import defaultdict, deque
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -30,7 +34,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
-from telegram import Update
+from telegram import InputFile, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -97,6 +101,87 @@ PROMPTS_DIR = Path(os.environ.get("PROMPTS_DIR") or Path.cwd() / "prompts")
 STICKERS_FILE = Path(os.environ.get("STICKERS_FILE") or Path.cwd() / "stickers.json")
 STICKER_CHANCE = 0.35  # fraction of replies that get a sticker follow-up
 
+# Optional voice replies use k2-fsa/OmniVoice as an external CLI (it pulls in
+# torch, so it is deliberately not a Python dependency of this bot):
+# https://github.com/k2-fsa/OmniVoice
+#
+# Two OmniVoice capabilities drive the integration:
+# - Voice Design: Control voices via assigned speaker attributes (gender, age,
+#   pitch, dialect/accent, whisper, etc.). They are passed via --instruct;
+#   `/voice <instruct>` stores them per chat, OMNIVOICE_INSTRUCT sets the
+#   default.
+# - Fine-grained Control: Non-verbal symbols (e.g., [laughter]) and
+#   pronunciation correction via pinyin or phonemes. The model's text is
+#   forwarded to OmniVoice verbatim, so these inline controls survive.
+OMNIVOICE_CMD = os.environ.get("OMNIVOICE_CMD", "omnivoice-infer")
+OMNIVOICE_MODEL = os.environ.get("OMNIVOICE_MODEL", "k2-fsa/OmniVoice")
+OMNIVOICE_INSTRUCT = os.environ.get(
+    "OMNIVOICE_INSTRUCT", "male, very low pitch, russian accent"
+).strip()
+OMNIVOICE_DEVICE = os.environ.get("OMNIVOICE_DEVICE", "").strip()
+OMNIVOICE_ARGS = os.environ.get("OMNIVOICE_ARGS", "").strip()
+OMNIVOICE_TIMEOUT = float(os.environ.get("OMNIVOICE_TIMEOUT", "300"))
+VOICE_REPLIES_DEFAULT = os.environ.get("VOICE_REPLIES", "").lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+FFMPEG_BIN = os.environ.get("FFMPEG_BIN", "ffmpeg")
+
+# Telegram's cloud Bot API caps getFile downloads at 20 MB. Photos are tiny;
+# this mainly guards against large audio/document uploads.
+MAX_MEDIA_BYTES = 20 * 1024 * 1024
+
+# Prepended to the system prompt when a chat has voice replies enabled. It
+# teaches the model the OmniVoice inline syntax so full control survives the
+# text -> TTS boundary.
+VOICE_SYSTEM_HINT_RU = (
+    "Ты отвечаешь голосом через TTS OmniVoice, поэтому пиши так, чтобы текст "
+    "естественно звучал вслух на русском языке.\n"
+    "Правила:\n"
+    "1. Пиши разговорно, короткими фразами. Не используй markdown, списки, "
+    "таблицы, эмодзи, ссылки и код.\n"
+    "2. Всё записывай словами: числа, даты, время, проценты, валюты, "
+    "сокращения и символы ('15%' -> 'пятнадцать процентов', "
+    "'т.е.' -> 'то есть'). Иностранные слова и названия пиши кириллицей "
+    "так, как они произносятся.\n"
+    "3. Можно изредка, там где это уместно, вставлять невербальные теги "
+    "строго из этого списка: [laughter], [sigh], [surprise-oh], "
+    "[question-oh], [confirmation-en], [dissatisfaction-hnn]. "
+    "Других тегов не придумывай. Теги пиши латиницей, ровно в таком виде, "
+    "не переводи и не объясняй их.\n"
+    "4. Квадратные скобки используй только для этих тегов. Не используй "
+    "пиньинь, фонемы и любую другую транскрипцию."
+)
+
+def sanitize(text: str) -> str:
+    """Remove bracketed labels from a chat message, leaving plain text only.
+
+    OmniVoice non-verbal controls (`[laughter]`, `[sigh]`, ...) still reach TTS
+    because voice synthesis uses the raw model output.
+    """
+    return re.sub(r"\[[^\]]+\]", "", text).strip()
+
+
+def _omnivoice_argv() -> list[str] | None:
+    """Return the configured OmniVoice command, or None when it is missing."""
+    try:
+        argv = shlex.split(OMNIVOICE_CMD)
+    except ValueError:
+        logger.error("OMNIVOICE_CMD is not a valid command line")
+        return None
+    if not argv:
+        return None
+    if shutil.which(argv[0]) is None and not Path(argv[0]).is_file():
+        return None
+    return argv
+
+
+def omnivoice_available() -> bool:
+    return _omnivoice_argv() is not None
+
+
 # Emoji reactions the bot may randomly slap on *any* message in a chat it's
 # in (not just messages directed at it). These must be from Telegram's fixed
 # set of allowed reaction emoji (see https://core.telegram.org/bots/api#reactiontypeemoji).
@@ -146,15 +231,11 @@ PERSONA_DISPLAY_NAMES = _parse_personas(os.environ.get("PERSONAS", ""))
 # "default" is the persona used by /ask, /complete, and plain-text messages.
 ALL_PERSONA_KEYS = {"default", *PERSONA_DISPLAY_NAMES.keys()}
 
-# Only ever ~1-2 people using the bot concurrently, and there's plenty of
-# headroom (model weights are ~4.5GiB), so there's no need to pin personas to
-# fixed slots. Just run llama-server with -np 2 and let its default automatic
-# slot selection do the work: it matches an incoming prompt against existing
-# slots by prefix similarity, and when a persona doesn't match anything
-# already cached (e.g. a "3rd" distinct conversation shows up), it evicts the
-# least-recently-used slot on its own. That's the LRU behavior we want, so
-# id_slot is left as -1 (auto) below - no PERSONA_SLOT mapping needed.
-#   llama-server -m model.gguf -c 32768 -np 2 --cache-reuse 256 \
+# Single-slot setup: run llama-server with -np 1 so the whole -c context is
+# one KV cache, and pin every request to id_slot=0 below. There is no
+# per-user/per-persona slot separation; cache_prompt reuses the common prefix
+# of whichever chat spoke last, and switching chats evicts the previous one.
+#   llama-server -m model.gguf -c 32768 -np 1 --cache-reuse 256 \
 #       -fa on --cache-type-k q8_0 --cache-type-v q8_0
 
 # Prepended to the default system prompt when /complete is used, instructing the
@@ -292,6 +373,7 @@ GENERATING_FRAME_INTERVAL = 3.2  # seconds between placeholder edits
 #     "system_overrides": {persona: str},
 #     "history": {persona: [ {role, content}, ... ]},
 #     "recent_messages": deque(maxlen=RECENT_MESSAGES_MAXLEN),
+#     "voice": {"enabled": bool, "instruct": str},
 # }}
 # ---------------------------------------------------------------------------
 
@@ -300,6 +382,10 @@ chat_state = defaultdict(
         "system_overrides": {},
         "history": defaultdict(list),
         "recent_messages": deque(maxlen=RECENT_MESSAGES_MAXLEN),
+        "voice": {
+            "enabled": VOICE_REPLIES_DEFAULT and omnivoice_available(),
+            "instruct": OMNIVOICE_INSTRUCT,
+        },
     }
 )
 
@@ -597,6 +683,334 @@ def build_recent_messages_block(chat_id: int) -> str | None:
     lines.append("")
     lines.append("===============================")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Multimodal Telegram attachments
+#
+# llama-server accepts OpenAI-compatible content parts: image_url (base64 data
+# URI) and input_audio (base64 + format). Telegram voice notes arrive as
+# OGG/Opus, which llama.cpp cannot decode, so audio is transcoded to 16 kHz
+# mono WAV with ffmpeg first. Images from Telegram are JPEG; image documents
+# keep their MIME type. Requires llama-server to run with --mmproj.
+# ---------------------------------------------------------------------------
+
+_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
+_AUDIO_SUFFIXES = (".mp3", ".wav", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".aac")
+_PASSTHROUGH_AUDIO = {"wav", "mp3", "flac"}
+
+
+class MediaError(Exception):
+    """Raised when an attachment cannot be turned into a model content part."""
+
+
+def _document_kind(document) -> str | None:
+    mime = (document.mime_type or "").lower()
+    name = (document.file_name or "").lower()
+    if mime.startswith("image/") or name.endswith(_IMAGE_SUFFIXES):
+        return "image"
+    if mime.startswith("audio/") or name.endswith(_AUDIO_SUFFIXES):
+        return "audio"
+    return None
+
+
+def _audio_format(mime: str | None, file_name: str | None) -> str | None:
+    mime = (mime or "").lower()
+    name = (file_name or "").lower()
+    if "mpeg" in mime or "mp3" in mime or name.endswith(".mp3"):
+        return "mp3"
+    if "wav" in mime or name.endswith(".wav"):
+        return "wav"
+    if "flac" in mime or name.endswith(".flac"):
+        return "flac"
+    return None
+
+
+def _media_label(message) -> str | None:
+    """Short Russian label for a media-only message, used in chat history."""
+    if message is None:
+        return None
+    if getattr(message, "photo", None):
+        return "[фото]"
+    if getattr(message, "voice", None):
+        return "[голосовое]"
+    if getattr(message, "audio", None):
+        return "[аудио]"
+    document = getattr(message, "document", None)
+    if document is not None:
+        kind = _document_kind(document)
+        if kind == "image":
+            return "[изображение]"
+        if kind == "audio":
+            return "[аудио]"
+    return None
+
+
+def _message_has_media(message) -> bool:
+    return _media_label(message) is not None
+
+
+def _default_media_prompt(labels: list[str]) -> str:
+    joined = " ".join(labels)
+    has_image = "[фото]" in joined or "[изображение]" in joined
+    has_audio = "[голосовое]" in joined or "[аудио]" in joined
+    if has_image and has_audio:
+        return "Ответь на эти вложения."
+    if has_image:
+        return "Посмотри на изображение и ответь."
+    return "Прослушай аудио и ответь."
+
+
+async def _download_telegram_file(file_obj) -> bytes:
+    try:
+        tg_file = await file_obj.get_file()
+        data = await tg_file.download_as_bytearray()
+    except Exception as exc:
+        raise MediaError(f"Не смог скачать вложение: {exc}") from exc
+    if len(data) > MAX_MEDIA_BYTES:
+        raise MediaError("Вложение больше 20 МБ — Telegram не отдаст его боту.")
+    return bytes(data)
+
+
+async def _audio_to_wav(raw: bytes) -> bytes | None:
+    """Decode any ffmpeg-supported audio to 16 kHz mono PCM WAV."""
+    ffmpeg = shutil.which(FFMPEG_BIN)
+    if ffmpeg is None:
+        return None
+    with tempfile.TemporaryDirectory(prefix="sanyallm-in-") as tmp:
+        src = Path(tmp) / "input"
+        dst = Path(tmp) / "output.wav"
+        src.write_bytes(raw)
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(src),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(dst),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            logger.warning("ffmpeg timed out decoding audio")
+            return None
+        if proc.returncode != 0 or not dst.exists():
+            logger.warning(
+                "ffmpeg failed decoding audio: %s",
+                (stderr or b"")[-1000:].decode("utf-8", "replace"),
+            )
+            return None
+        return dst.read_bytes()
+
+
+def _image_part(raw: bytes, mime: str) -> dict:
+    encoded = b64encode(raw).decode("ascii")
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:{mime};base64,{encoded}"},
+    }
+
+
+async def _audio_part(raw: bytes, fmt: str | None) -> dict:
+    wav = await _audio_to_wav(raw)
+    if wav is not None:
+        payload = {"data": b64encode(wav).decode("ascii"), "format": "wav"}
+    elif fmt in _PASSTHROUGH_AUDIO:
+        payload = {"data": b64encode(raw).decode("ascii"), "format": fmt}
+    else:
+        raise MediaError(
+            "Не могу декодировать аудио: нужен ffmpeg (FFMPEG_BIN) "
+            "для OGG/Opus, M4A и других форматов."
+        )
+    return {"type": "input_audio", "input_audio": payload}
+
+
+async def _media_parts_from_message(message) -> tuple[list[dict], list[str]]:
+    parts: list[dict] = []
+    labels: list[str] = []
+
+    if message.photo:
+        raw = await _download_telegram_file(message.photo[-1])
+        parts.append(_image_part(raw, "image/jpeg"))
+        labels.append("[фото]")
+
+    if message.voice:
+        raw = await _download_telegram_file(message.voice)
+        parts.append(await _audio_part(raw, None))
+        labels.append("[голосовое]")
+
+    if message.audio:
+        raw = await _download_telegram_file(message.audio)
+        fmt = _audio_format(message.audio.mime_type, message.audio.file_name)
+        parts.append(await _audio_part(raw, fmt))
+        labels.append("[аудио]")
+
+    document = message.document
+    if document is not None:
+        kind = _document_kind(document)
+        if kind is not None:
+            raw = await _download_telegram_file(document)
+            if kind == "image":
+                parts.append(_image_part(raw, document.mime_type or "image/jpeg"))
+                labels.append("[изображение]")
+            else:
+                fmt = _audio_format(document.mime_type, document.file_name)
+                parts.append(await _audio_part(raw, fmt))
+                labels.append("[аудио]")
+
+    return parts, labels
+
+
+async def build_message_media(update: Update) -> tuple[list[dict], list[str]]:
+    """Collect image/audio parts from the current message, or from the message
+    it replies to when the current one is text-only."""
+    message = update.message
+    if message is None:
+        return [], []
+    if _message_has_media(message):
+        return await _media_parts_from_message(message)
+    replied = message.reply_to_message
+    if _message_has_media(replied):
+        return await _media_parts_from_message(replied)
+    return [], []
+
+
+# ---------------------------------------------------------------------------
+# OmniVoice TTS (optional external CLI)
+# ---------------------------------------------------------------------------
+
+
+async def synthesize_voice(text: str, instruct: str | None) -> bytes | None:
+    """Render text with OmniVoice and return OGG/Opus bytes, or None.
+
+    The text is forwarded verbatim so OmniVoice's inline controls
+    (`[laughter]`, pinyin tones, CMU phonemes) keep working. Voice design
+    attributes go through --instruct. Any failure (missing CLI/ffmpeg,
+    timeout, non-zero exit) is logged and treated as "no voice reply".
+    """
+    argv = _omnivoice_argv()
+    if argv is None or not text.strip():
+        return None
+    ffmpeg = shutil.which(FFMPEG_BIN)
+    if ffmpeg is None:
+        logger.warning("Skipping voice reply: %s not found", FFMPEG_BIN)
+        return None
+
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="sanyallm-tts-") as tmp:
+        wav_path = Path(tmp) / "reply.wav"
+        ogg_path = Path(tmp) / "reply.ogg"
+        cmd = [
+            *argv,
+            f"--model={OMNIVOICE_MODEL}",
+            f"--text={text}",
+            f"--output={wav_path}",
+        ]
+        if instruct:
+            cmd.append(f"--instruct={instruct}")
+        if OMNIVOICE_DEVICE:
+            cmd.append(f"--device={OMNIVOICE_DEVICE}")
+        if OMNIVOICE_ARGS:
+            try:
+                cmd.extend(shlex.split(OMNIVOICE_ARGS))
+            except ValueError:
+                logger.warning("Ignoring malformed OMNIVOICE_ARGS")
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=OMNIVOICE_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            logger.warning(
+                "OmniVoice timed out after %.0fs (elapsed %.1fs)",
+                OMNIVOICE_TIMEOUT,
+                time.monotonic() - started,
+            )
+            return None
+        if proc.returncode != 0:
+            logger.warning(
+                "OmniVoice exited %s after %.1fs: %s",
+                proc.returncode,
+                time.monotonic() - started,
+                (stderr or b"")[-2000:].decode("utf-8", "replace"),
+            )
+            return None
+        if not wav_path.exists():
+            logger.warning(
+                "OmniVoice produced no audio at %s after %.1fs",
+                wav_path,
+                time.monotonic() - started,
+            )
+            return None
+        if stderr:
+            # omnivoice-infer logs the selected device and generation progress
+            # to stderr; surface the first lines so slow CPU fallbacks are
+            # obvious without changing the global log level.
+            for line in stderr.decode("utf-8", "replace").strip().splitlines()[:2]:
+                logger.info("OmniVoice: %s", line)
+
+        enc = await asyncio.create_subprocess_exec(
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(wav_path),
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "48k",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-f",
+            "ogg",
+            str(ogg_path),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, enc_err = await asyncio.wait_for(enc.communicate(), timeout=60)
+        except asyncio.TimeoutError:
+            enc.kill()
+            await enc.wait()
+            logger.warning("ffmpeg timed out encoding voice reply")
+            return None
+        if enc.returncode != 0 or not ogg_path.exists():
+            logger.warning(
+                "ffmpeg failed encoding voice reply: %s",
+                (enc_err or b"")[-2000:].decode("utf-8", "replace"),
+            )
+            return None
+        ogg_bytes = ogg_path.read_bytes()
+        logger.info(
+            "OmniVoice: %d chars -> %d OGG bytes in %.1fs",
+            len(text),
+            len(ogg_bytes),
+            time.monotonic() - started,
+        )
+        return ogg_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -1221,13 +1635,19 @@ async def run_chat_with_tools(
 async def query_llama_server(
     chat_id: int,
     persona: str,
-    user_message: str,
+    user_message: str | list[dict],
     system_prompt: str | None = None,
     telegram_context: str | None = None,
     recent_messages_block: str | None = None,
+    history_text: str | None = None,
 ) -> str:
     """Send the conversation (system + history + new message) for the given
     persona to llama-server and return the assistant's reply text.
+
+    user_message is either plain text or an OpenAI-style content list with
+    text/image_url/input_audio parts. history_text is the compact text-only
+    representation stored in history, so base64 attachments never accumulate
+    across turns.
 
     If system_prompt is given, it overrides the persona's effective system
     prompt for this single request only (nothing stored is touched).
@@ -1236,6 +1656,9 @@ async def query_llama_server(
     prompt. Putting facts last keeps them next to the user turn so the
     model does not bury them under a long style prompt and invent
     «хз кто ты» answers.
+
+    When voice replies are enabled for the chat, an OmniVoice style hint is
+    appended so non-verbal tags and pronunciation overrides reach the TTS.
 
     For the default persona, if ITMO credentials are configured, a tool
     loop may call get_itmo_schedule. Only the final assistant text is
@@ -1258,6 +1681,9 @@ async def query_llama_server(
 
     history = state["history"][persona]
 
+    if state["voice"]["enabled"]:
+        effective_system = f"{effective_system}\n\n{VOICE_SYSTEM_HINT_RU}"
+
     use_tools = persona == "default" and itmo_tools_enabled()
     if use_tools:
         effective_system = (
@@ -1273,9 +1699,9 @@ async def query_llama_server(
 
     payload = {
         "temperature": 0.7,
-        # Let llama-server auto-pick/evict slots by prompt similarity + LRU
-        # rather than pinning a fixed slot per persona (see note near
-        # PERSONA_DISPLAY_NAMES above for why).
+        # One shared slot for every chat/persona; no per-user slot separation
+        # (see note near PERSONA_DISPLAY_NAMES above).
+        "id_slot": 0,
         "cache_prompt": True,
         # Uncomment if you want to force-disable Qwen3 thinking mode per request:
         # "chat_template_kwargs": {"enable_thinking": False},
@@ -1295,10 +1721,17 @@ async def query_llama_server(
 
     if reply is None:
         reply = ""
+    # Drop bracketed spans that are not allowed OmniVoice tags before the
+    # reply is stored or sent, so unknown [labels] never reach the user.
+    reply = sanitize(reply)
 
     # Update history and keep it bounded (final user/assistant turns only —
-    # tool traces stay inside the harness and are not stored).
-    history.append({"role": "user", "content": user_message})
+    # tool traces stay inside the harness and are not stored). Attachments are
+    # stored as their text labels, never as base64 payloads.
+    stored_user = history_text if history_text is not None else user_message
+    if not isinstance(stored_user, str):
+        stored_user = _message_text({"content": stored_user})
+    history.append({"role": "user", "content": stored_user})
     history.append({"role": "assistant", "content": reply})
     if len(history) > MAX_HISTORY_MESSAGES:
         state["history"][persona] = history[-MAX_HISTORY_MESSAGES:]
@@ -1322,8 +1755,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"{persona_list}\n"
         "  - ask a friend, answer comes back as a quotation\n"
         "/reset - clear conversation history\n"
-        "/system [name] <text> - set a custom system prompt (default, or a persona name)\n\n"
-        "You can also just send plain text, it's treated like /ask.\n"
+        "/system [name] <text> - set a custom system prompt (default, or a persona name)\n"
+        "/voice [on|off|reset|<instruct>] - voice replies via OmniVoice; "
+        "<instruct> is e.g. 'female, low pitch, british accent'\n\n"
+        "You can also just send plain text, a photo, a voice note, or an audio/image "
+        "file, it's treated like /ask.\n"
         "Reply to any message with a command (or tag me in a group) to include "
         "that message as context."
     )
@@ -1366,6 +1802,66 @@ async def set_system(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
 
+@restricted
+async def voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Toggle OmniVoice replies and set voice-design attributes per chat.
+
+    /voice on|off          enable/disable voice notes
+    /voice reset           drop the chat's instruct, back to OMNIVOICE_INSTRUCT
+    /voice <instruct>      voice design, e.g. "female, low pitch, british accent"
+                           (also enables voice replies)
+    """
+    chat_id = update.effective_chat.id
+    state = chat_state[chat_id]["voice"]
+    available = omnivoice_available()
+    args = context.args
+
+    if not args:
+        instruct = state["instruct"] or "авто"
+        await update.message.reply_text(
+            f"Голосовые ответы: {'вкл' if state['enabled'] else 'выкл'}\n"
+            f"Голос: {instruct}\n"
+            f"OmniVoice: {'найден' if available else 'не найден'}\n\n"
+            "/voice on — включить\n"
+            "/voice off — выключить\n"
+            "/voice reset — сбросить instruct\n"
+            "/voice <instruct> — голосовой дизайн, например: "
+            "female, low pitch, british accent"
+        )
+        return
+
+    sub = args[0].lower()
+    if sub == "off":
+        state["enabled"] = False
+        await update.message.reply_text("Голосовые ответы выключены.")
+        return
+
+    if sub == "reset":
+        state["instruct"] = OMNIVOICE_INSTRUCT
+        state["enabled"] = True
+        await update.message.reply_text("Голос сброшен на авто.")
+        return
+
+    if not available:
+        await update.message.reply_text(
+            "OmniVoice не найден. Поставь его отдельно: "
+            "`uv tool install omnivoice` (потом проверь PATH) или укажи "
+            "OMNIVOICE_CMD с полным путём к omnivoice-infer."
+        )
+        return
+
+    if sub == "on":
+        state["enabled"] = True
+        await update.message.reply_text("Голосовые ответы включены.")
+        return
+
+    state["instruct"] = " ".join(args).strip()
+    state["enabled"] = True
+    await update.message.reply_text(
+        f"Голос: {state['instruct']}\nГолосовые ответы включены."
+    )
+
+
 async def _animate_placeholder(message, stop_event: asyncio.Event) -> None:
     """Cycle the placeholder message through GENERATING_FRAMES until stop_event
     is set. Edit failures (e.g. message deleted, rate limits) are ignored."""
@@ -1400,11 +1896,33 @@ async def _respond(
     If quote=True, the final answer is wrapped in a blockquote and prefixed
     with "Спросил своего кореша $NAME, вот что он ответил:".
 
+    Attachments on the current message (or on the message it replies to) are
+    downloaded and sent as multimodal content parts. When voice replies are
+    enabled for the chat, the answer is also rendered through OmniVoice and
+    sent as an OGG/Opus voice note.
+
     Builds the "=== Telegram context ===" and "=== Последние сообщения чата ==="
     blocks for this request and records the bot's own answer into the chat's
     recent-messages ring buffer."""
     bot = update.message.get_bot()
     await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+
+    try:
+        media_parts, media_labels = await build_message_media(update)
+    except MediaError as exc:
+        await update.message.reply_text(str(exc))
+        return
+
+    if media_parts:
+        prompt_text = text.strip() or _default_media_prompt(media_labels)
+        user_content: str | list[dict] = [
+            {"type": "text", "text": prompt_text},
+            *media_parts,
+        ]
+        history_text = f"{prompt_text} {' '.join(media_labels)}"
+    else:
+        user_content = text
+        history_text = text
 
     placeholder = await update.message.reply_text(GENERATING_FRAMES[0])
 
@@ -1418,11 +1936,21 @@ async def _respond(
         answer = await query_llama_server(
             chat_id,
             persona,
-            text,
+            user_content,
             system_prompt=system_prompt,
             telegram_context=telegram_context,
             recent_messages_block=recent_block,
+            history_text=history_text,
         )
+        voice_bytes = None
+        voice_state = chat_state[chat_id]["voice"]
+        if voice_state["enabled"] and answer.strip():
+            try:
+                voice_bytes = await synthesize_voice(
+                    answer, voice_state["instruct"] or None
+                )
+            except Exception:
+                logger.exception("Voice synthesis failed")
         error_text = None
     except httpx.ConnectError:
         answer = None
@@ -1449,20 +1977,24 @@ async def _respond(
             await update.message.reply_text(error_text)
         return
 
+    # Chat text is plain: bracketed OmniVoice labels are stripped. They were
+    # already passed to synthesize_voice above, so the voice note keeps them.
+    chat_text = sanitize(answer) or "…"
+
     # Record the bot's own answer into the recent-messages ring buffer so the
     # model sees the whole conversation flow, including what the bot said.
     bot_name = f"Bot ({bot.username})" if bot.username else "Bot"
-    record_chat_message(chat_id, bot_name, answer)
+    record_chat_message(chat_id, bot_name, chat_text)
 
     if quote:
         prefix = escape_markdown(
             f"Спросил своего кореша {display_name}, вот что он ответил:", version=2
         )
-        body = format_as_quote(answer)
+        body = format_as_quote(chat_text)
         final_text = f"{prefix}\n{body}"
         parse_mode = ParseMode.MARKDOWN_V2
     else:
-        final_text = answer
+        final_text = chat_text
         parse_mode = None
 
     # Telegram messages are capped at 4096 chars. If the answer fits, just edit
@@ -1484,7 +2016,15 @@ async def _respond(
         except BadRequest:
             await update.message.reply_text(chunk)
 
-    sticker_id = pick_sticker_for_reply(answer)
+    if voice_bytes:
+        try:
+            await update.message.reply_voice(
+                voice=InputFile(voice_bytes, filename="reply.ogg")
+            )
+        except BadRequest:
+            logger.exception("Failed to send voice reply")
+
+    sticker_id = pick_sticker_for_reply(chat_text)
     if sticker_id:
         try:
             await bot.send_sticker(chat_id=chat_id, sticker=sticker_id)
@@ -1501,7 +2041,10 @@ async def ask(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     text = " ".join(context.args)
     user_message = build_reply_dialog(update, text) or text
-    if not user_message:
+    if not user_message and not (
+        _message_has_media(update.message)
+        or _message_has_media(update.message.reply_to_message)
+    ):
         await update.message.reply_text(
             "Дурак, на что мне отвечать? или спроси нормально или сделай реплай с /ask"
         )
@@ -1539,7 +2082,10 @@ def make_ask_persona_handler(persona: str, display_name: str):
         chat_id = update.effective_chat.id
         text = " ".join(context.args)
         user_message = build_reply_dialog(update, text) or text
-        if not user_message:
+        if not user_message and not (
+            _message_has_media(update.message)
+            or _message_has_media(update.message.reply_to_message)
+        ):
             await update.message.reply_text(
                 f"Usage: /ask_{persona} <your question> (or reply to a message with /ask_{persona})"
             )
@@ -1558,11 +2104,15 @@ def make_ask_persona_handler(persona: str, display_name: str):
 
 
 def _mentions_bot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """True if the bot's @username is tagged anywhere in the message text."""
+    """True if the bot's @username is tagged in the message text or caption."""
     bot_username = context.bot.username
-    if not bot_username or not update.message or not update.message.text:
+    message = update.message
+    if not bot_username or message is None:
         return False
-    return f"@{bot_username}".lower() in update.message.text.lower()
+    text = message.text or message.caption
+    if not text:
+        return False
+    return f"@{bot_username}".lower() in text.lower()
 
 
 def _strip_mention(text: str, context: ContextTypes.DEFAULT_TYPE) -> str:
@@ -1574,13 +2124,17 @@ def _strip_mention(text: str, context: ContextTypes.DEFAULT_TYPE) -> str:
 
 @restricted
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Fallback for plain text messages (no command) - treated like /ask.
+    """Fallback for plain text and media messages - treated like /ask.
 
     In private chats, every plain message is answered as before. In group
     chats, only messages that either @mention the bot or are a reply to one
     of the bot's own messages are answered, so the bot doesn't respond to
     every group message - but a reply to the bot still carries that message's
-    text in as context via build_reply_dialog()."""
+    text in as context via build_reply_dialog().
+
+    Photos, voice notes, audio files, and image/audio documents are passed to
+    llama-server as OpenAI multimodal content parts; captions are used as the
+    prompt, with a generic prompt when there is no caption."""
     chat_id = update.effective_chat.id
     is_group = update.effective_chat.type in ("group", "supergroup")
     replied = update.message.reply_to_message
@@ -1592,13 +2146,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if is_group and not (mentioned or is_reply_to_bot):
         return
 
-    text = (
-        _strip_mention(update.message.text, context)
-        if mentioned
-        else update.message.text
-    )
+    text = update.message.text or update.message.caption or ""
+    if mentioned:
+        text = _strip_mention(text, context)
     user_message = build_reply_dialog(update, text) or text
-    if not user_message:
+    if not user_message and not (
+        _message_has_media(update.message) or _message_has_media(replied)
+    ):
         return
     await _respond(update, chat_id, "default", user_message)
 
@@ -1614,7 +2168,7 @@ async def record_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.effective_chat.id if update.effective_chat else None
     if chat_id is None:
         return
-    text = message.text or message.caption
+    text = message.text or message.caption or _media_label(message)
     if not text:
         return
     record_chat_message(chat_id, resolve_display_name(message.from_user), text)
@@ -1674,17 +2228,26 @@ def main() -> None:
 
     app = Application.builder().token(BOT_TOKEN).build()
 
+    media_filter = (
+        filters.PHOTO
+        | filters.VOICE
+        | filters.AUDIO
+        | filters.Document.IMAGE
+        | filters.Document.AUDIO
+    )
+
     # Group -1: record every message into the per-chat ring buffer BEFORE any
     # other handler runs (groups are executed in ascending order), so when a
     # reply is generated the current message is already in the buffer.
     app.add_handler(
-        MessageHandler(filters.TEXT | filters.CAPTION, record_message),
+        MessageHandler(filters.TEXT | filters.CAPTION | media_filter, record_message),
         group=-1,
     )
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("system", set_system))
+    app.add_handler(CommandHandler("voice", voice))
     app.add_handler(CommandHandler("ask", ask))
     app.add_handler(CommandHandler("alo_nahui", ask))
     app.add_handler(CommandHandler("complete", complete))
@@ -1694,7 +2257,12 @@ def main() -> None:
                 f"ask_{persona}", make_ask_persona_handler(persona, display_name)
             )
         )
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(
+        MessageHandler(
+            (filters.TEXT | media_filter) & ~filters.COMMAND,
+            handle_message,
+        )
+    )
 
     # Separate handler group (1) so this runs *alongside* the group-0 handlers
     # above (e.g. handle_message), rather than one short-circuiting the other.
@@ -1716,6 +2284,25 @@ def main() -> None:
         logger.info(
             "ITMO schedule harness off (set ITMO_ISU_USERNAME/PASSWORD or "
             "ITMO_ACCESS_TOKEN)"
+        )
+    omnivoice_argv = _omnivoice_argv()
+    if omnivoice_argv:
+        resolved = shutil.which(omnivoice_argv[0]) or omnivoice_argv[0]
+        logger.info(
+            "OmniVoice found (%s), device=%s, voice replies available",
+            resolved,
+            OMNIVOICE_DEVICE or "auto",
+        )
+    else:
+        logger.info(
+            "OmniVoice not found (%s); install with `uv tool install omnivoice` "
+            "or set OMNIVOICE_CMD. /voice on is unavailable until then.",
+            OMNIVOICE_CMD,
+        )
+    if shutil.which(FFMPEG_BIN) is None:
+        logger.warning(
+            "ffmpeg not found (%s): voice/audio input and voice replies need it",
+            FFMPEG_BIN,
         )
     app.run_polling()
 
