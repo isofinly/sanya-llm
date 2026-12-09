@@ -4,8 +4,7 @@
 The bot keeps short per-chat/per-persona histories, enriches prompts with
 Telegram context (author, reply chain, recent messages), passes photos and
 audio to a multimodal llama-server, optionally synthesizes voice replies with
-OmniVoice, optionally adds stickers and emoji reactions, and can query the
-unofficial my.itmo.ru schedule API when ITMO credentials are configured.
+OmniVoice, and optionally adds stickers and emoji reactions.
 
 Run `uv run sanyallm` (see README.md for configuration and llama-server
 setup). No credentials are stored in this file; everything sensitive comes
@@ -15,7 +14,6 @@ from environment variables.
 import asyncio
 import functools
 import hashlib
-import html
 import json
 import logging
 import os
@@ -24,18 +22,13 @@ import shlex
 import shutil
 import tempfile
 import time
-import urllib.parse
-import uuid
-from base64 import b64encode, urlsafe_b64encode
+from base64 import b64encode
 from collections import defaultdict, deque
-from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 from telegram import InputFile, Update
-from telegram.constants import ChatAction, ParseMode
+from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telegram.ext import (
     Application,
@@ -116,7 +109,7 @@ STICKER_CHANCE = 0.35  # fraction of replies that get a sticker follow-up
 #   default.
 # - Fine-grained Control: Non-verbal symbols (e.g., [laughter]) and
 #   pronunciation correction via pinyin or phonemes. The model's text is
-#   forwarded to OmniVoice verbatim, so these inline controls survive.
+#   passed to OmniVoice with inline controls preserved.
 OMNIVOICE_CMD = os.environ.get("OMNIVOICE_CMD", "omnivoice-infer")
 OMNIVOICE_MODEL = os.environ.get("OMNIVOICE_MODEL", "k2-fsa/OmniVoice")
 OMNIVOICE_INSTRUCT_DEFAULT = "male, very low pitch, russian accent"
@@ -145,6 +138,14 @@ MAX_MEDIA_BYTES = 20 * 1024 * 1024
 # Prepended to the system prompt when a chat has voice replies enabled. It
 # teaches the model the OmniVoice inline syntax so full control survives the
 # text -> TTS boundary.
+VOICE_TAGS = (
+    "[laughter]",
+    "[sigh]",
+    "[surprise-oh]",
+    "[question-oh]",
+    "[confirmation-en]",
+    "[dissatisfaction-hnn]",
+)
 VOICE_SYSTEM_HINT_RU = (
     "Ты отвечаешь голосом через TTS OmniVoice, поэтому пиши так, чтобы текст "
     "естественно звучал вслух на русском языке.\n"
@@ -156,8 +157,7 @@ VOICE_SYSTEM_HINT_RU = (
     "'т.е.' -> 'то есть'). Иностранные слова и названия пиши кириллицей "
     "так, как они произносятся.\n"
     "3. Можно изредка, там где это уместно, вставлять невербальные теги "
-    "строго из этого списка: [laughter], [sigh], [surprise-oh], "
-    "[question-oh], [confirmation-en], [dissatisfaction-hnn]. "
+    f"строго из этого списка: {', '.join(VOICE_TAGS)}. "
     "Других тегов не придумывай. Теги пиши латиницей, ровно в таком виде, "
     "не переводи и не объясняй их.\n"
     "4. Квадратные скобки используй только для этих тегов. Не используй "
@@ -165,13 +165,13 @@ VOICE_SYSTEM_HINT_RU = (
 )
 
 
-def sanitize(text: str) -> str:
-    """Remove bracketed labels from a chat message, leaving plain text only.
-
-    OmniVoice non-verbal controls (`[laughter]`, `[sigh]`, ...) still reach TTS
-    because voice synthesis uses the raw model output.
-    """
-    return re.sub(r"\[[^\]]+\]", "", text).strip()
+def sanitize(text: str, *, keep_voice_tags: bool = False) -> str:
+    """Remove bracketed labels, optionally keeping allowed TTS controls."""
+    return re.sub(
+        r"\[[^\]]+\]",
+        lambda match: match[0] if keep_voice_tags and match[0] in VOICE_TAGS else "",
+        text,
+    ).strip()
 
 
 def _omnivoice_argv() -> list[str] | None:
@@ -406,6 +406,7 @@ chat_state = defaultdict(
     lambda: {
         "system_overrides": {},
         "history": defaultdict(list),
+        "last_reply_ids": {},
         "recent_messages": deque(maxlen=RECENT_MESSAGES_MAXLEN),
         "voice": {
             "enabled": VOICE_REPLIES_DEFAULT and omnivoice_available(),
@@ -513,17 +514,7 @@ REPLY_CONTEXT_MAX_CHARS = 2000  # truncate very long quoted messages
 # --- Feature 1: structured info about the current message --------------------
 
 
-def _previous_chat_message(chat_id: int) -> str | None:
-    """Return the second-to-last ring-buffer entry (the message before the
-    current one). The current ask is already recorded by record_message in
-    handler group -1, so recent[-1] is 'now' and recent[-2] is 'previous'."""
-    recent = chat_state[chat_id]["recent_messages"]
-    if len(recent) < 2:
-        return None
-    return recent[-2]
-
-
-def build_telegram_context(update: Update, chat_id: int | None = None) -> str:
+def build_telegram_context(update: Update) -> str:
     """Build the '=== Telegram context ===' block appended after the persona
     prompt (see query_llama_server). Facts the model must treat as ground
     truth for questions like 'как меня зовут?' / 'кто писал до этого?'.
@@ -543,7 +534,6 @@ def build_telegram_context(update: Update, chat_id: int | None = None) -> str:
         - Тип: group
         - Время: 18:24
         - Это ответ на сообщение от Рома
-        - Прошлое сообщение в чате: Роман: ну чё там
 
         =========================
     """
@@ -591,13 +581,6 @@ def build_telegram_context(update: Update, chat_id: int | None = None) -> str:
         else:
             lines.append("- Это ответ на сообщение")
 
-    if chat_id is not None:
-        prev = _previous_chat_message(chat_id)
-        if prev:
-            lines.append(f"- Прошлое сообщение в чате: {prev}")
-        else:
-            lines.append("- Прошлого сообщения в буфере нет (чат только начался)")
-
     lines.append("")
     lines.append("=========================")
     return "\n".join(lines)
@@ -630,7 +613,9 @@ def _format_gap(seconds: int) -> str:
     return f"{hours} {_plural_ru(hours, 'час', 'часа', 'часов')}"
 
 
-def build_reply_dialog(update: Update, current_text: str) -> str | None:
+def build_reply_dialog(
+    update: Update, current_text: str, persona: str = "default"
+) -> str | None:
     """If this message is a Telegram reply, build a dialog-style block with the
     original author, their text, the time gap, and the current reply. Example:
 
@@ -642,7 +627,7 @@ def build_reply_dialog(update: Update, current_text: str) -> str | None:
 
         "нет"
 
-    Returns None when this isn't a reply (or the replied message has no text)."""
+    Return None when no quote is needed or available."""
     message = update.message
     replied = message.reply_to_message if message else None
     if replied is None:
@@ -654,6 +639,12 @@ def build_reply_dialog(update: Update, current_text: str) -> str | None:
     quoted_text = quoted_text.strip()
     if not quoted_text:
         return None
+    current_text = current_text.strip()
+    in_history = (
+        bool(current_text)
+        and chat_state[message.chat_id]["last_reply_ids"].get(persona)
+        == replied.message_id
+    )
     if len(quoted_text) > REPLY_CONTEXT_MAX_CHARS:
         quoted_text = quoted_text[:REPLY_CONTEXT_MAX_CHARS] + "…"
 
@@ -666,15 +657,8 @@ def build_reply_dialog(update: Update, current_text: str) -> str | None:
         if gap > 0:
             gap_prefix = f"Через {_format_gap(gap)} "
 
-    lines = [
-        f"{author} написал:",
-        "",
-        f'"{quoted_text}"',
-        "",
-        f"{gap_prefix}{current_author} ответил:",
-    ]
-
-    current_text = (current_text or "").strip()
+    lines = [] if in_history else [f"{author} написал:", "", f'"{quoted_text}"', ""]
+    lines.append(f"{gap_prefix}{current_author} ответил:")
     if current_text:
         if len(current_text) > REPLY_CONTEXT_MAX_CHARS:
             current_text = current_text[:REPLY_CONTEXT_MAX_CHARS] + "…"
@@ -686,7 +670,9 @@ def build_reply_dialog(update: Update, current_text: str) -> str | None:
 # --- Feature 3: ring buffer of recent chat messages --------------------------
 
 
-def record_chat_message(chat_id: int, name: str, text: str) -> None:
+def record_chat_message(
+    chat_id: int, name: str, text: str, message_id: int | None = None
+) -> None:
     """Append one entry ('Name: text') to the chat's recent-messages ring buffer.
     Long messages are truncated so the buffer doesn't blow up the context."""
     text = (text or "").strip()
@@ -694,17 +680,21 @@ def record_chat_message(chat_id: int, name: str, text: str) -> None:
         return
     if len(text) > RECENT_MESSAGE_MAX_CHARS:
         text = text[:RECENT_MESSAGE_MAX_CHARS].rstrip() + "…"
-    chat_state[chat_id]["recent_messages"].append(f"{name}: {text}")
+    state = chat_state[chat_id]
+    state["recent_messages"].append(f"{name}: {text}")
+    state["last_recorded_id"] = message_id
 
 
-def build_recent_messages_block(chat_id: int) -> str | None:
-    """Format the chat's recent-message ring buffer as a block for the system
-    prompt. Returns None if the buffer is empty."""
-    recent = chat_state[chat_id]["recent_messages"]
+def build_recent_messages_block(chat_id: int, message_id: int) -> str | None:
+    """Exclude the current turn recorded by the group -1 handler."""
+    state = chat_state[chat_id]
+    recent = list(state["recent_messages"])
+    if state.get("last_recorded_id") == message_id:
+        recent.pop()
     if not recent:
         return None
     lines = ["=== Последние сообщения чата ===", ""]
-    lines.extend(list(recent))
+    lines.extend(recent)
     lines.append("")
     lines.append("===============================")
     return "\n".join(lines)
@@ -786,18 +776,26 @@ def _default_media_prompt(labels: list[str]) -> str:
     return "Прослушай аудио и ответь."
 
 
-async def _download_telegram_file(file_obj) -> bytes:
+def _check_media_size(size: int | None) -> None:
+    if size is not None and size > MAX_MEDIA_BYTES:
+        raise MediaError("Вложение больше 20 МБ — Telegram не отдаст его боту.")
+
+
+async def _download_telegram_file(file_obj) -> bytearray:
+    _check_media_size(file_obj.file_size)
     try:
         tg_file = await file_obj.get_file()
+        _check_media_size(tg_file.file_size)
         data = await tg_file.download_as_bytearray()
+    except MediaError:
+        raise
     except Exception as exc:
         raise MediaError(f"Не смог скачать вложение: {exc}") from exc
-    if len(data) > MAX_MEDIA_BYTES:
-        raise MediaError("Вложение больше 20 МБ — Telegram не отдаст его боту.")
-    return bytes(data)
+    _check_media_size(len(data))
+    return data
 
 
-async def _audio_to_wav(raw: bytes) -> bytes | None:
+async def _audio_to_wav(raw: bytearray) -> bytes | None:
     """Decode any ffmpeg-supported audio to 16 kHz mono PCM WAV."""
     ffmpeg = shutil.which(FFMPEG_BIN)
     if ffmpeg is None:
@@ -840,7 +838,7 @@ async def _audio_to_wav(raw: bytes) -> bytes | None:
         return dst.read_bytes()
 
 
-def _image_part(raw: bytes, mime: str) -> dict:
+def _image_part(raw: bytearray, mime: str) -> dict:
     encoded = b64encode(raw).decode("ascii")
     return {
         "type": "image_url",
@@ -848,7 +846,7 @@ def _image_part(raw: bytes, mime: str) -> dict:
     }
 
 
-async def _audio_part(raw: bytes, fmt: str | None) -> dict:
+async def _audio_part(raw: bytearray, fmt: str | None) -> dict:
     wav = await _audio_to_wav(raw)
     if wav is not None:
         payload = {"data": b64encode(wav).decode("ascii"), "format": "wav"}
@@ -917,6 +915,21 @@ async def build_message_media(update: Update) -> tuple[list[dict], list[str]]:
 # ---------------------------------------------------------------------------
 
 
+def _voice_text(text: str) -> str:
+    """Treat nonempty lines as sentences for TTS without changing chat text."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return text
+    for i, line in enumerate(lines[:-1]):
+        # Punctuate the words before trailing emotion tags.
+        words = line
+        while words.endswith(VOICE_TAGS):
+            words = words[: words.rfind("[")].rstrip()
+        if words and not re.search(r"""[.!?…][»”"'’)\]]*$""", words):
+            lines[i] = words.rstrip(",;:") + "." + line[len(words) :]
+    return " ".join(lines)
+
+
 def _omnivoice_cmd(
     argv: list[str], text: str, output: Path, instruct: str | None
 ) -> list[str]:
@@ -924,7 +937,7 @@ def _omnivoice_cmd(
     cmd = [
         *argv,
         f"--model={OMNIVOICE_MODEL}",
-        f"--text={text}",
+        f"--text={_voice_text(text)}",
         f"--output={output}",
         *_omnivoice_reference_args(),
     ]
@@ -943,8 +956,8 @@ def _omnivoice_cmd(
 async def synthesize_voice(text: str, instruct: str | None) -> bytes | None:
     """Render text with OmniVoice and return OGG/Opus bytes, or None.
 
-    The text is forwarded verbatim so OmniVoice's inline controls
-    (`[laughter]`, pinyin tones, CMU phonemes) keep working. Voice design
+    Line breaks become sentence boundaries; OmniVoice's inline controls
+    (`[laughter]`, pinyin tones, CMU phonemes) are preserved. Voice design
     attributes go through --instruct. Any failure (missing CLI/ffmpeg,
     timeout, non-zero exit) is logged and treated as "no voice reply".
     """
@@ -1048,411 +1061,8 @@ async def synthesize_voice(text: str, instruct: str | None) -> bytes | None:
 
 
 # ---------------------------------------------------------------------------
-# ITMO schedule integration (unofficial my.itmo.ru client + tool loop)
-#
-# Auth is Keycloak (ITMO.ID) with PKCE, the same flow as
-# https://github.com/iburakov/my-itmo-ru-to-ical — there is no public SDK.
-# Credentials come from env and are never logged:
-#
-#     ITMO_ISU_USERNAME / ITMO_ISU_PASSWORD  — preferred, token is refreshed
-#     ITMO_ACCESS_TOKEN                      — fallback Bearer (cookie / pasted)
-#
-# The default persona gets a `get_itmo_schedule` tool when credentials are
-# configured. llama-server accepts a `tools` array on /v1/chat/completions.
-# Some Qwen templates emit XML `<tool_call>` in content instead of structured
-# `tool_calls`; both are handled. Bot history stays final user/assistant turns
-# only — tool traces are not persisted.
+# LLM call
 # ---------------------------------------------------------------------------
-
-MOSCOW = ZoneInfo("Europe/Moscow")
-
-_CLIENT_ID = "student-personal-cabinet"
-_REDIRECT_URI = "https://my.itmo.ru/login/callback"
-_PROVIDER = "https://id.itmo.ru/auth/realms/itmo"
-_API_BASE = "https://my.itmo.ru/api"
-
-_FORM_ACTION_REGEX = re.compile(
-    rf'"loginAction":\s*"(?P<action>{re.escape(_PROVIDER)}[^"]*)"',
-    re.DOTALL,
-)
-
-_MAX_RANGE_DAYS = 14
-_TOKEN_TTL_SEC = 50 * 60
-_SCHEDULE_TTL_SEC = 15 * 60
-_HTTP_TIMEOUT = 30.0
-
-MAX_TOOL_ROUNDS = 3
-TOOL_NAME = "get_itmo_schedule"
-
-_TOOL_CALL_JSON_RE = re.compile(
-    r"<tool_call>\s*(\{.*?\})\s*</tool_call>",
-    re.DOTALL,
-)
-_TOOL_CALL_XML_RE = re.compile(
-    r"<tool_call>\s*<function=(?P<name>[\w.-]+)>\s*(?P<body>.*?)</function>\s*</tool_call>",
-    re.DOTALL,
-)
-_PARAM_RE = re.compile(
-    r"<parameter=(?P<key>[\w.-]+)>\s*(?P<value>.*?)\s*</parameter>",
-    re.DOTALL,
-)
-
-
-class ItmoError(Exception):
-    """Raised for auth / API failures that the harness turns into tool text."""
-
-
-def moscow_today() -> str:
-    return datetime.now(MOSCOW).date().isoformat()
-
-
-def itmo_configured() -> bool:
-    token = _env_token()
-    user = os.environ.get("ITMO_ISU_USERNAME", "").strip()
-    password = os.environ.get("ITMO_ISU_PASSWORD", "")
-    return bool(token or (user and password))
-
-
-def itmo_tools_enabled() -> bool:
-    return itmo_configured()
-
-
-def _env_token() -> str | None:
-    raw = os.environ.get("ITMO_ACCESS_TOKEN", "").strip()
-    if not raw:
-        return None
-    if raw.lower().startswith("bearer "):
-        raw = raw[7:].strip()
-    return raw or None
-
-
-def _generate_code_verifier() -> str:
-    raw = urlsafe_b64encode(os.urandom(40)).decode("utf-8")
-    return re.sub("[^a-zA-Z0-9]+", "", raw)
-
-
-def _code_challenge(code_verifier: str) -> str:
-    digest = hashlib.sha256(code_verifier.encode("utf-8")).digest()
-    return urlsafe_b64encode(digest).decode("utf-8").replace("=", "")
-
-
-def _parse_iso_date(value: str) -> date | None:
-    try:
-        return date.fromisoformat(value)
-    except ValueError:
-        return None
-
-
-def normalize_date_range(date_start: str, date_end: str | None) -> tuple[str, str]:
-    """Validate YYYY-MM-DD, swap if inverted, clamp to _MAX_RANGE_DAYS."""
-    start = _parse_iso_date((date_start or "").strip())
-    end_raw = (date_end or date_start or "").strip()
-    end = _parse_iso_date(end_raw) if end_raw else start
-    if start is None or end is None:
-        raise ItmoError("даты должны быть YYYY-MM-DD")
-    if end < start:
-        start, end = end, start
-    if (end - start).days > _MAX_RANGE_DAYS:
-        end = start + timedelta(days=_MAX_RANGE_DAYS)
-    return start.isoformat(), end.isoformat()
-
-
-def _weekday_ru(iso: str) -> str:
-    parsed = _parse_iso_date(iso)
-    if parsed is None:
-        return "?"
-    return ["пн", "вт", "ср", "чт", "пт", "сб", "вс"][parsed.weekday()]
-
-
-def _short_building(building: str) -> str:
-    lower = building.lower()
-    if "ломоносова" in lower:
-        return "Ломо"
-    if "кронверк" in lower:
-        return "ГК"
-    if "песочн" in lower:
-        return "Песочная"
-    if "чайковск" in lower:
-        return "Чайковского"
-    if "биржев" in lower:
-        return "Биржа"
-    return building.strip()
-
-
-def _lesson_subject(lesson: dict) -> str:
-    for key in ("subject", "subject_title", "title", "discipline", "name"):
-        value = lesson.get(key)
-        if value:
-            return str(value)
-    return "Пара"
-
-
-def _lesson_kind(lesson: dict) -> str:
-    for key in ("type", "work_type", "work_type_name", "format", "type_name"):
-        value = lesson.get(key)
-        if value:
-            return str(value)
-    return ""
-
-
-def _lesson_teacher(lesson: dict) -> str:
-    for key in ("teacher_name", "teacher_fullname", "teacher"):
-        value = lesson.get(key)
-        if isinstance(value, dict):
-            name = value.get("name") or value.get("fio")
-            if name:
-                return str(name)
-        elif value:
-            return str(value)
-    teachers = lesson.get("teachers")
-    if isinstance(teachers, list) and teachers:
-        first = teachers[0]
-        if isinstance(first, dict):
-            return str(first.get("name") or first.get("fio") or "")
-        return str(first)
-    return ""
-
-
-def format_schedule(payload: dict, date_start: str, date_end: str) -> str:
-    """Turn my.itmo JSON into compact Russian text for the model."""
-    days = payload.get("data")
-    if days is None and isinstance(payload.get("result"), list):
-        days = payload["result"]
-    if not isinstance(days, list) or not days:
-        if date_start == date_end:
-            return f"{date_start} ({_weekday_ru(date_start)}): пар нет"
-        return f"{date_start}–{date_end}: пар нет (или пустой ответ my.itmo)"
-
-    lines: list[str] = []
-    for day in days:
-        if not isinstance(day, dict):
-            continue
-        day_date = str(day.get("date") or "")
-        lessons = day.get("lessons") or []
-        wd = _weekday_ru(day_date) if day_date else "?"
-        header = f"{day_date} ({wd})" if day_date else "день без даты"
-        if not lessons:
-            lines.append(f"{header}: пар нет")
-            continue
-        lines.append(header)
-        for lesson in lessons:
-            if not isinstance(lesson, dict):
-                continue
-            time_start = lesson.get("time_start") or "?"
-            time_end = lesson.get("time_end") or "?"
-            kind = _lesson_kind(lesson)
-            subject = _lesson_subject(lesson)
-            building = _short_building(str(lesson.get("building") or ""))
-            room = str(lesson.get("room") or lesson.get("auditorium") or "").strip()
-            place = " ".join(p for p in (building, room) if p)
-            teacher = _lesson_teacher(lesson)
-            bits = [f"{time_start}–{time_end}"]
-            if kind:
-                bits.append(kind)
-            bits.append(subject)
-            extras = [p for p in (place, teacher) if p]
-            row = " ".join(bits)
-            if extras:
-                row += " | " + " | ".join(extras)
-            lines.append(f"- {row}")
-
-    if not lines:
-        return f"{date_start}–{date_end}: пар нет"
-    return "\n".join(lines)
-
-
-class ItmoClient:
-    def __init__(self) -> None:
-        self._lock = asyncio.Lock()
-        self._token: str | None = None
-        self._token_expires_at: float = 0.0
-        self._schedule_cache: dict[tuple[str, str], tuple[float, str]] = {}
-
-    async def get_schedule_text(self, date_start: str, date_end: str) -> str:
-        """Fetch and format personal schedule. Never raises — returns error text."""
-        try:
-            start, end = normalize_date_range(date_start, date_end)
-        except ItmoError as e:
-            return str(e)
-
-        cache_key = (start, end)
-        cached = self._schedule_cache.get(cache_key)
-        now = time.monotonic()
-        if cached and now - cached[0] < _SCHEDULE_TTL_SEC:
-            return cached[1]
-
-        try:
-            payload = await self._fetch_raw(start, end)
-            text = format_schedule(payload, start, end)
-        except Exception:
-            logger.exception("my.itmo schedule request failed")
-            return "my.itmo не отвечает"
-
-        self._schedule_cache[cache_key] = (now, text)
-        return text
-
-    async def _fetch_raw(self, date_start: str, date_end: str) -> dict:
-        token = await self._get_token()
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-            resp = await client.get(
-                f"{_API_BASE}/schedule/schedule/personal",
-                params={"date_start": date_start, "date_end": date_end},
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/json",
-                },
-            )
-            if resp.status_code == 401:
-                token = await self._get_token(force_refresh=True)
-                resp = await client.get(
-                    f"{_API_BASE}/schedule/schedule/personal",
-                    params={"date_start": date_start, "date_end": date_end},
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Accept": "application/json",
-                    },
-                )
-            if resp.status_code >= 400:
-                logger.warning("my.itmo schedule HTTP %s", resp.status_code)
-                raise ItmoError(f"my.itmo HTTP {resp.status_code}")
-            return resp.json()
-
-    async def _get_token(self, force_refresh: bool = False) -> str:
-        async with self._lock:
-            now = time.monotonic()
-            if not force_refresh and self._token and now < self._token_expires_at:
-                return self._token
-
-            user = os.environ.get("ITMO_ISU_USERNAME", "").strip()
-            password = os.environ.get("ITMO_ISU_PASSWORD", "")
-            if user and password:
-                try:
-                    token = await self._login(user, password)
-                    self._token = token
-                    self._token_expires_at = now + _TOKEN_TTL_SEC
-                    return token
-                except Exception:
-                    logger.exception("ITMO.ID login failed")
-                    fallback = _env_token()
-                    if fallback:
-                        logger.warning("Falling back to ITMO_ACCESS_TOKEN")
-                        self._token = fallback
-                        self._token_expires_at = now + _TOKEN_TTL_SEC
-                        return fallback
-                    raise ItmoError("не удалось войти в ITMO.ID") from None
-
-            env = _env_token()
-            if env:
-                self._token = env
-                # Pasted tokens we cannot refresh; keep using until 401.
-                self._token_expires_at = now + _TOKEN_TTL_SEC
-                return env
-            raise ItmoError("ITMO credentials not configured")
-
-    async def _login(self, username: str, password: str) -> str:
-        code_verifier = _generate_code_verifier()
-        code_challenge = _code_challenge(code_verifier)
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-            auth_resp = await client.get(
-                f"{_PROVIDER}/protocol/openid-connect/auth",
-                params={
-                    "protocol": "oauth2",
-                    "response_type": "code",
-                    "client_id": _CLIENT_ID,
-                    "redirect_uri": _REDIRECT_URI,
-                    "scope": "openid",
-                    "state": "im_not_a_browser",
-                    "code_challenge_method": "S256",
-                    "code_challenge": code_challenge,
-                },
-                follow_redirects=True,
-            )
-            auth_resp.raise_for_status()
-
-            match = _FORM_ACTION_REGEX.search(auth_resp.text)
-            if not match:
-                raise ItmoError("Keycloak login form not found")
-            form_action = html.unescape(match.group("action"))
-
-            form_resp = await client.post(
-                form_action,
-                data={"username": username, "password": password},
-                follow_redirects=False,
-            )
-            if form_resp.status_code != 302:
-                raise ItmoError(f"Keycloak login failed ({form_resp.status_code})")
-
-            location = form_resp.headers.get("Location", "")
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
-            codes = query.get("code")
-            if not codes:
-                raise ItmoError("No auth code in Keycloak redirect")
-            auth_code = codes[0]
-
-            token_resp = await client.post(
-                f"{_PROVIDER}/protocol/openid-connect/token",
-                data={
-                    "grant_type": "authorization_code",
-                    "client_id": _CLIENT_ID,
-                    "redirect_uri": _REDIRECT_URI,
-                    "code": auth_code,
-                    "code_verifier": code_verifier,
-                },
-                follow_redirects=False,
-            )
-            token_resp.raise_for_status()
-            data = token_resp.json()
-            token = data.get("access_token")
-            if not token:
-                raise ItmoError("Keycloak response had no access_token")
-            logger.info("Got a new ITMO.ID access token")
-            return token
-
-
-_itmo_client: ItmoClient | None = None
-
-
-def get_client() -> ItmoClient:
-    global _itmo_client
-    if _itmo_client is None:
-        _itmo_client = ItmoClient()
-    return _itmo_client
-
-
-def itmo_tools_schema() -> list[dict[str, Any]]:
-    today = moscow_today()
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": TOOL_NAME,
-                "description": (
-                    f"Живое расписание пар из my.itmo.ru. Сегодня {today} "
-                    "(Europe/Moscow). Вызови, если спрашивают про пары, "
-                    "расписание, куда идти на учёбу, когда следующая пара. "
-                    "Не выдумывай пары — только факты из этого инструмента. "
-                    "date_start и date_end — YYYY-MM-DD, включительно, "
-                    "не длиннее двух недель."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "date_start": {
-                            "type": "string",
-                            "description": "Начало периода YYYY-MM-DD",
-                        },
-                        "date_end": {
-                            "type": "string",
-                            "description": (
-                                "Конец периода YYYY-MM-DD (можно = date_start)"
-                            ),
-                        },
-                    },
-                    "required": ["date_start", "date_end"],
-                },
-            },
-        }
-    ]
 
 
 def _message_text(message: dict) -> str:
@@ -1472,200 +1082,6 @@ def _message_text(message: dict) -> str:
     return str(content)
 
 
-def _parse_arguments(raw: Any) -> dict:
-    if isinstance(raw, dict):
-        return raw
-    if not raw:
-        return {}
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
-
-
-def _xml_tool_calls(text: str) -> list[dict]:
-    calls: list[dict] = []
-    for match in _TOOL_CALL_JSON_RE.finditer(text):
-        try:
-            payload = json.loads(match.group(1))
-        except json.JSONDecodeError:
-            continue
-        name = payload.get("name") or payload.get("function")
-        args = payload.get("arguments") or payload.get("parameters") or {}
-        if name:
-            calls.append(
-                {
-                    "id": f"call_{uuid.uuid4().hex[:12]}",
-                    "type": "function",
-                    "function": {
-                        "name": str(name),
-                        "arguments": (
-                            args
-                            if isinstance(args, str)
-                            else json.dumps(args, ensure_ascii=False)
-                        ),
-                    },
-                    "_from_xml": True,
-                }
-            )
-    for match in _TOOL_CALL_XML_RE.finditer(text):
-        name = match.group("name")
-        args = {
-            m.group("key"): m.group("value")
-            for m in _PARAM_RE.finditer(match.group("body"))
-        }
-        calls.append(
-            {
-                "id": f"call_{uuid.uuid4().hex[:12]}",
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "arguments": json.dumps(args, ensure_ascii=False),
-                },
-                "_from_xml": True,
-            }
-        )
-    return calls
-
-
-def extract_tool_calls(message: dict) -> list[dict]:
-    structured = message.get("tool_calls") or []
-    if structured:
-        normalized: list[dict] = []
-        for i, call in enumerate(structured):
-            if not isinstance(call, dict):
-                continue
-            fn = call.get("function") or {}
-            normalized.append(
-                {
-                    "id": call.get("id") or f"call_{i}",
-                    "type": "function",
-                    "function": {
-                        "name": (fn.get("name") if isinstance(fn, dict) else None)
-                        or call.get("name")
-                        or "",
-                        "arguments": (
-                            fn.get("arguments") if isinstance(fn, dict) else None
-                        )
-                        or "{}",
-                    },
-                }
-            )
-        if any(c["function"]["name"] for c in normalized):
-            return normalized
-
-    text = _message_text(message)
-    if "<tool_call>" in text:
-        return _xml_tool_calls(text)
-    return []
-
-
-async def _execute_tool(name: str, arguments: dict) -> str:
-    if name != TOOL_NAME:
-        return f"неизвестный инструмент: {name}"
-    date_start = str(arguments.get("date_start") or "").strip()
-    date_end = str(arguments.get("date_end") or date_start).strip()
-    if not date_start:
-        return "нужны date_start и date_end (YYYY-MM-DD)"
-    return await get_client().get_schedule_text(date_start, date_end)
-
-
-def _tool_result_messages(call: dict, result: str) -> list[dict]:
-    call_id = call.get("id") or f"call_{uuid.uuid4().hex[:12]}"
-    name = (call.get("function") or {}).get("name") or TOOL_NAME
-    if call.get("_from_xml"):
-        return [
-            {
-                "role": "user",
-                "content": (
-                    f"Результат {name}:\n{result}\n\n"
-                    "Ответь по этим фактам в своём стиле. Не выдумывай пары."
-                ),
-            }
-        ]
-    return [
-        {
-            "role": "tool",
-            "tool_call_id": call_id,
-            "name": name,
-            "content": result,
-        }
-    ]
-
-
-def _assistant_followup_message(message: dict, tool_calls: list[dict]) -> dict:
-    if tool_calls and not tool_calls[0].get("_from_xml"):
-        return {
-            "role": "assistant",
-            "content": message.get("content"),
-            "tool_calls": [
-                {
-                    "id": c["id"],
-                    "type": "function",
-                    "function": {
-                        "name": c["function"]["name"],
-                        "arguments": (
-                            c["function"]["arguments"]
-                            if isinstance(c["function"]["arguments"], str)
-                            else json.dumps(
-                                c["function"]["arguments"], ensure_ascii=False
-                            )
-                        ),
-                    },
-                }
-                for c in tool_calls
-            ],
-        }
-    return {"role": "assistant", "content": _message_text(message) or ""}
-
-
-async def run_chat_with_tools(
-    url: str,
-    messages: list[dict],
-    payload: dict,
-    timeout: float,
-) -> str:
-    """POST to llama-server, execute schedule tools, return final assistant text."""
-    working = list(messages)
-    last_text = ""
-
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        for round_i in range(MAX_TOOL_ROUNDS + 1):
-            body = {**payload, "messages": working, "tools": itmo_tools_schema()}
-            resp = await client.post(url, json=body)
-            resp.raise_for_status()
-            data = resp.json()
-            message = data["choices"][0]["message"]
-            last_text = _message_text(message)
-            tool_calls = extract_tool_calls(message)
-
-            if not tool_calls:
-                return last_text
-
-            if round_i >= MAX_TOOL_ROUNDS:
-                logger.warning("ITMO harness hit max tool rounds")
-                return last_text or "не смог достать расписание, my.itmo молчит"
-
-            working.append(_assistant_followup_message(message, tool_calls))
-            for call in tool_calls:
-                fn = call.get("function") or {}
-                name = fn.get("name") or ""
-                args = _parse_arguments(fn.get("arguments"))
-                logger.info("ITMO tool %s dates=%s", name, args)
-                result = await _execute_tool(name, args)
-                working.extend(_tool_result_messages(call, result))
-
-    return last_text or "не смог достать расписание, my.itmo молчит"
-
-
-# ---------------------------------------------------------------------------
-# LLM call
-# ---------------------------------------------------------------------------
-
-
 async def query_llama_server(
     chat_id: int,
     persona: str,
@@ -1674,9 +1090,8 @@ async def query_llama_server(
     telegram_context: str | None = None,
     recent_messages_block: str | None = None,
     history_text: str | None = None,
-) -> str:
-    """Send the conversation (system + history + new message) for the given
-    persona to llama-server and return the assistant's reply text.
+) -> tuple[str, str]:
+    """Return the plain chat reply and the version with allowed voice tags.
 
     user_message is either plain text or an OpenAI-style content list with
     text/image_url/input_audio parts. history_text is the compact text-only
@@ -1692,11 +1107,7 @@ async def query_llama_server(
     «хз кто ты» answers.
 
     When voice replies are enabled for the chat, an OmniVoice style hint is
-    appended so non-verbal tags and pronunciation overrides reach the TTS.
-
-    For the default persona, if ITMO credentials are configured, a tool
-    loop may call get_itmo_schedule. Only the final assistant text is
-    stored in history."""
+    appended so allowed non-verbal tags reach TTS. History stores plain text."""
     state = chat_state[chat_id]
     effective_system = (
         system_prompt
@@ -1704,29 +1115,14 @@ async def query_llama_server(
         else get_effective_system(chat_id, persona)
     )
 
-    # Persona first, live chat facts last (closer to the user message).
-    suffix_parts = []
-    if recent_messages_block:
-        suffix_parts.append(recent_messages_block)
-    if telegram_context:
-        suffix_parts.append(telegram_context)
-    if suffix_parts:
-        effective_system = "\n\n".join([effective_system, *suffix_parts])
-
-    history = state["history"][persona]
-
+    # Keep the reusable prefix ahead of per-message context.
     if state["voice"]["enabled"]:
         effective_system = f"{effective_system}\n\n{VOICE_SYSTEM_HINT_RU}"
+    for block in (recent_messages_block, telegram_context):
+        if block:
+            effective_system += f"\n\n{block}"
 
-    use_tools = persona == "default" and itmo_tools_enabled()
-    if use_tools:
-        effective_system = (
-            f"{effective_system}\n\n"
-            f"Сегодня {moscow_today()} (Europe/Moscow). "
-            "Если спрашивают про пары или расписание — вызови get_itmo_schedule, "
-            "не выдумывай."
-        )
-
+    history = state["history"][persona]
     messages = [{"role": "system", "content": effective_system}]
     messages.extend(history)
     messages.append({"role": "user", "content": user_message})
@@ -1741,36 +1137,28 @@ async def query_llama_server(
         # "chat_template_kwargs": {"enable_thinking": False},
     }
 
-    if use_tools:
-        reply = await run_chat_with_tools(
-            LLAMA_SERVER_URL, messages, payload, REQUEST_TIMEOUT
-        )
-    else:
-        payload["messages"] = messages
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-            resp = await client.post(LLAMA_SERVER_URL, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-        reply = data["choices"][0]["message"]["content"]
+    payload["messages"] = messages
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        resp = await client.post(LLAMA_SERVER_URL, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+    reply = data["choices"][0]["message"]["content"] or ""
+    chat_text = sanitize(reply)
+    voice_text = (
+        sanitize(reply, keep_voice_tags=True) if state["voice"]["enabled"] else ""
+    )
 
-    if reply is None:
-        reply = ""
-    # Drop bracketed spans that are not allowed OmniVoice tags before the
-    # reply is stored or sent, so unknown [labels] never reach the user.
-    reply = sanitize(reply)
-
-    # Update history and keep it bounded (final user/assistant turns only —
-    # tool traces stay inside the harness and are not stored). Attachments are
-    # stored as their text labels, never as base64 payloads.
+    # History stays plain text; attachments are labels, never base64 payloads.
     stored_user = history_text if history_text is not None else user_message
     if not isinstance(stored_user, str):
         stored_user = _message_text({"content": stored_user})
     history.append({"role": "user", "content": stored_user})
-    history.append({"role": "assistant", "content": reply})
+    history.append({"role": "assistant", "content": chat_text})
+    state["last_reply_ids"].pop(persona, None)
     if len(history) > MAX_HISTORY_MESSAGES:
         state["history"][persona] = history[-MAX_HISTORY_MESSAGES:]
 
-    return reply
+    return chat_text, voice_text
 
 
 # ---------------------------------------------------------------------------
@@ -1802,7 +1190,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 @restricted
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
-    chat_state[chat_id]["history"] = defaultdict(list)
+    chat_state[chat_id]["history"].clear()
+    chat_state[chat_id]["last_reply_ids"].clear()
     await update.message.reply_text("History cleared.")
 
 
@@ -1830,7 +1219,8 @@ async def set_system(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     chat_state[chat_id]["system_overrides"][persona] = text
-    chat_state[chat_id]["history"][persona] = []  # fresh context for that persona only
+    chat_state[chat_id]["history"].pop(persona, None)
+    chat_state[chat_id]["last_reply_ids"].pop(persona, None)
     await update.message.reply_text(
         f"System prompt for '{persona}' updated, its history reset."
     )
@@ -1906,8 +1296,13 @@ async def voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def _animate_placeholder(message, stop_event: asyncio.Event) -> None:
     """Cycle the placeholder message through GENERATING_FRAMES until stop_event
     is set. Edit failures (e.g. message deleted, rate limits) are ignored."""
-    i = 0
+    i = 1  # The placeholder already shows frame 0.
     while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=GENERATING_FRAME_INTERVAL)
+            return
+        except TimeoutError:
+            pass
         frame = GENERATING_FRAMES[i % len(GENERATING_FRAMES)]
         try:
             await message.edit_text(frame)
@@ -1915,10 +1310,6 @@ async def _animate_placeholder(message, stop_event: asyncio.Event) -> None:
             # Message unchanged, deleted, or edited too fast - safe to ignore.
             pass
         i += 1
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=GENERATING_FRAME_INTERVAL)
-        except asyncio.TimeoutError:
-            pass
 
 
 async def _respond(
@@ -1946,7 +1337,6 @@ async def _respond(
     blocks for this request and records the bot's own answer into the chat's
     recent-messages ring buffer."""
     bot = update.message.get_bot()
-    await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
     try:
         media_parts, media_labels = await build_message_media(update)
@@ -1970,11 +1360,11 @@ async def _respond(
     stop_event = asyncio.Event()
     animation_task = asyncio.create_task(_animate_placeholder(placeholder, stop_event))
 
-    telegram_context = build_telegram_context(update, chat_id=chat_id)
-    recent_block = build_recent_messages_block(chat_id)
+    telegram_context = build_telegram_context(update)
+    recent_block = build_recent_messages_block(chat_id, update.message.message_id)
 
     try:
-        answer = await query_llama_server(
+        chat_text, voice_text = await query_llama_server(
             chat_id,
             persona,
             user_content,
@@ -1983,29 +1373,18 @@ async def _respond(
             recent_messages_block=recent_block,
             history_text=history_text,
         )
-        voice_bytes = None
-        voice_state = chat_state[chat_id]["voice"]
-        if voice_state["enabled"] and answer.strip():
-            try:
-                voice_bytes = await synthesize_voice(
-                    answer, voice_state["instruct"] or None
-                )
-            except Exception:
-                logger.exception("Voice synthesis failed")
+        del user_content, media_parts  # Release base64 attachments before TTS.
         error_text = None
     except httpx.ConnectError:
-        answer = None
         error_text = (
             "Couldn't reach the local model server. Is llama-server running "
             f"at {LLAMA_SERVER_URL}?"
         )
     except httpx.HTTPStatusError as e:
         logger.exception("HTTP error from llama-server")
-        answer = None
         error_text = f"Model server returned an error: {e}"
     except Exception:
         logger.exception("Unexpected error querying llama-server")
-        answer = None
         error_text = "Something went wrong generating a reply."
     finally:
         stop_event.set()
@@ -2018,9 +1397,7 @@ async def _respond(
             await update.message.reply_text(error_text)
         return
 
-    # Chat text is plain: bracketed OmniVoice labels are stripped. They were
-    # already passed to synthesize_voice above, so the voice note keeps them.
-    chat_text = sanitize(answer) or "…"
+    chat_text = chat_text or "…"
 
     # Record the bot's own answer into the recent-messages ring buffer so the
     # model sees the whole conversation flow, including what the bot said.
@@ -2050,12 +1427,25 @@ async def _respond(
         try:
             await placeholder.edit_text(chunks[0])
         except BadRequest:
-            await update.message.reply_text(chunks[0])
+            placeholder = await update.message.reply_text(chunks[0])
     for chunk in chunks[1:]:
         try:
             await update.message.reply_text(chunk, parse_mode=parse_mode)
         except BadRequest:
             await update.message.reply_text(chunk)
+
+    # A reply to one chunk may refer to just that passage.
+    if len(chunks) == 1:
+        chat_state[chat_id]["last_reply_ids"][persona] = placeholder.message_id
+
+    voice_bytes = None
+    if voice_text:
+        try:
+            voice_bytes = await synthesize_voice(
+                voice_text, chat_state[chat_id]["voice"]["instruct"] or None
+            )
+        except Exception:
+            logger.exception("Voice synthesis failed")
 
     if voice_bytes:
         try:
@@ -2122,7 +1512,7 @@ def make_ask_persona_handler(persona: str, display_name: str):
     async def handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id
         text = " ".join(context.args)
-        user_message = build_reply_dialog(update, text) or text
+        user_message = build_reply_dialog(update, text, persona) or text
         if not user_message and not (
             _message_has_media(update.message)
             or _message_has_media(update.message.reply_to_message)
@@ -2212,7 +1602,9 @@ async def record_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     text = message.text or message.caption or _media_label(message)
     if not text:
         return
-    record_chat_message(chat_id, resolve_display_name(message.from_user), text)
+    record_chat_message(
+        chat_id, resolve_display_name(message.from_user), text, message.message_id
+    )
 
 
 async def react_to_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2319,13 +1711,6 @@ def main() -> None:
         logger.info("Access: anyone may use the bot (ALLOWED_USER_IDS=*)")
     else:
         logger.info("Access: %d allowed user(s)", len(ALLOWED_USER_IDS))
-    if itmo_tools_enabled():
-        logger.info("ITMO schedule harness enabled for default persona")
-    else:
-        logger.info(
-            "ITMO schedule harness off (set ITMO_ISU_USERNAME/PASSWORD or "
-            "ITMO_ACCESS_TOKEN)"
-        )
     omnivoice_argv = _omnivoice_argv()
     if omnivoice_argv:
         resolved = shutil.which(omnivoice_argv[0]) or omnivoice_argv[0]
